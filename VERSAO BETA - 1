@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>Rogue-like Hordas Top-down</title>
+<style>
+body, html {margin:0; padding:0; overflow:hidden; background:#111; font-family:Arial; color:white;}
+canvas {display:block; margin:0 auto; background:#222; border:2px solid #555;}
+#ui {position:absolute; top:10px; left:10px; background:rgba(0,0,0,0.6); padding:10px; border-radius:6px; width:320px; font-size:14px;}
+button {cursor:pointer; font-weight:bold; padding:6px; margin:4px 0; width:100%;}
+</style>
+</head>
+<body>
+<div id="ui">WASD mover, F ataque circular, SHIFT dash, P pausar.</div>
+<canvas id="gameCanvas" width="800" height="600"></canvas>
+
+<script>
+(() => {
+const canvas = document.getElementById("gameCanvas");
+const ctx = canvas.getContext("2d");
+const WIDTH = canvas.width, HEIGHT = canvas.height;
+
+let paused = false;
+let wave = 1;
+let enemies = [];
+let lootItems = [];
+let lastSpawn = 0;
+
+// --- Player ---
+const player = {
+  x:WIDTH/2, y:HEIGHT/2, size:20, color:"#1e90ff", speed:3,
+  hp:100, maxHp:100, level:1, xp:0, baseDamage:15,
+  attackCooldown:0, slashAnim:0, dashCooldown:0, dashDuration:0,
+  dirX:0, dirY:0, dashSpeed:10, lifesteal:false, aoeAttack:false,
+  multiAttack:false, shield:0, regen:0, coins:0
+};
+
+// --- Controls ---
+const keys = {};
+window.addEventListener("keydown", e=>{keys[e.key.toLowerCase()]=true; if(e.key.toLowerCase()==='p') e.preventDefault();});
+window.addEventListener("keyup", e=>keys[e.key.toLowerCase()]=false);
+
+// --- Skills / Power-ups ---
+const ALL_SKILLS = [
+{id:'hpBoost', name:'+30 HP', desc:'Aumenta HP máximo em 30', apply:()=>{player.maxHp+=30; player.hp+=30;}},
+{id:'speedBoost', name:'+0.5 Velocidade', desc:'Aumenta velocidade', apply:()=>{player.speed+=0.5;}},
+{id:'attackBoost', name:'+5 Dano', desc:'Dano de ataque circular +5', apply:()=>{player.baseDamage+=5;}},
+{id:'lifesteal', name:'Roubo de Vida', desc:'Recupera 20% do dano causado', apply:()=>{player.lifesteal=true;}},
+{id:'aoeAttack', name:'Ataque em Área', desc:'Ataque circular atinge todos os inimigos próximos', apply:()=>{player.aoeAttack=true;}},
+{id:'multiAttack', name:'Ataque Duplo', desc:'Ataque circular atinge duas vezes', apply:()=>{player.multiAttack=true;}},
+{id:'shield', name:'Escudo', desc:'Absorve 50 de dano', apply:()=>{player.shield+=50;}},
+{id:'regen', name:'Regeneração', desc:'Regenera 1 HP/segundo por 10s', apply:()=>{player.regen=600;}}
+];
+let learnedSkills = new Set();
+
+function generateSkillOptions(count=3){
+  const available = ALL_SKILLS.filter(s=>!learnedSkills.has(s.id));
+  if(available.length===0) return ALL_SKILLS.slice(0,count);
+  const options = [];
+  let pool = [...available];
+  while(options.length<count && pool.length>0){
+    const idx = Math.floor(Math.random()*pool.length);
+    options.push(pool.splice(idx,1)[0]);
+  }
+  return options;
+}
+
+function showSkillSelection(){
+  paused=true;
+  const ui = document.getElementById("ui");
+  ui.innerHTML="<b>Escolha uma habilidade:</b><br>";
+  const options = generateSkillOptions(3);
+  options.forEach(skill=>{
+    const btn=document.createElement("button");
+    btn.textContent=skill.name+" - "+skill.desc;
+    btn.onclick=()=>{
+      skill.apply();
+      learnedSkills.add(skill.id);
+      paused=false;
+      updateUI();
+    };
+    ui.appendChild(btn);
+  });
+}
+
+// --- UI ---
+function updateUI(){
+  if(paused) return;
+  const ui = document.getElementById("ui");
+  ui.innerHTML=`
+    <b>HP:</b> ${player.hp.toFixed(0)}/${player.maxHp}<br>
+    <b>XP:</b> ${player.xp}/${player.level*200}<br>
+    <b>Level:</b> ${player.level}<br>
+    <b>Moedas:</b> ${player.coins}<br>
+    <b>Habilidades:</b> ${[...learnedSkills].map(s=>s).join(",")||"Nenhuma"}<br>
+    <b>Pausa:</b> ${paused?"Sim":"Não"}
+  `;
+}
+
+// --- Utilities ---
+function dist(x1,y1,x2,y2){return Math.hypot(x2-x1,y2-y1);}
+function onLevelUp(){player.level++; showSkillSelection();}
+function gainXP(amount){player.xp+=amount; if(player.xp>=player.level*200){player.xp-=player.level*200; onLevelUp();} updateUI();}
+
+// --- Spawn wave ---
+function spawnWave(){
+  const count = 3 + player.level*2;
+  for(let i=0;i<count;i++){
+    let x,y;
+    do{x=Math.random()*WIDTH; y=Math.random()*HEIGHT;}while(dist(x,y,player.x,player.y)<200);
+    const typeRnd=Math.random();
+    enemies.push({
+      x,y,size:15,hp:20+player.level*10,maxHp:20+player.level*10,
+      speed: typeRnd<0.15?2+player.level*0.15 : 1+player.level*0.1,
+      color: typeRnd<0.15?"#ffa500":"#e55353",
+      alive:true, type:typeRnd<0.15?"fast":"normal"
+    });
+  }
+}
+
+// --- Ataque circular ---
+function playerAttack(){
+  if(player.attackCooldown>0) return;
+  player.attackCooldown=30;
+  player.slashAnim=8;
+  const attacks = player.multiAttack?2:1;
+  for(let a=0;a<attacks;a++){
+    enemies.forEach(e=>{
+      if(!e.alive) return;
+      const d=dist(player.x,player.y,e.x,e.y);
+      if(d<60){
+        e.hp-=player.baseDamage;
+        if(e.hp<=0){e.alive=false; gainXP(30); lootItems.push({x:e.x,y:e.y,size:10,type:Math.random()<0.5?'hp':'coin'});}
+        if(player.lifesteal) player.hp=Math.min(player.maxHp,player.hp + player.baseDamage*0.2);
+      }
+    });
+  }
+}
+
+// --- Update ---
+function update(){
+  if(paused) return;
+
+  if(player.attackCooldown>0) player.attackCooldown--;
+  if(player.dashCooldown>0) player.dashCooldown--;
+  if(player.dashDuration>0){player.dashDuration--; player.x+=player.dirX*player.dashSpeed; player.y+=player.dirY*player.dashSpeed;}
+  if(player.regen>0){player.hp=Math.min(player.maxHp,player.hp+0.05); player.regen--;}
+
+  if(player.dashDuration<=0){
+    let dx=0,dy=0;
+    if(keys['w']) dy-=1; if(keys['s']) dy+=1; if(keys['a']) dx-=1; if(keys['d']) dx+=1;
+    const len=Math.hypot(dx,dy);
+    if(len>0){dx/=len; dy/=len; player.x+=dx*player.speed; player.y+=dy*player.speed; player.dirX=dx; player.dirY=dy;}
+  }
+  player.x=Math.min(Math.max(player.size,player.x),WIDTH-player.size);
+  player.y=Math.min(Math.max(player.size,player.y),HEIGHT-player.size);
+
+  if(keys['shift'] && player.dashCooldown<=0 && (player.dirX!==0 || player.dirY!==0)){player.dashDuration=5; player.dashCooldown=60;}
+  if(keys['f']) playerAttack();
+
+  enemies.forEach(e=>{
+    if(!e.alive) return;
+    let dx=player.x-e.x, dy=player.y-e.y, d=Math.hypot(dx,dy);
+    if(d>1){dx/=d; dy/=d; e.x+=dx*e.speed; e.y+=dy*e.speed;}
+    if(d<player.size+e.size){
+      let dmg=0.5;
+      if(player.shield>0){ let absorb=Math.min(player.shield,dmg); player.shield-=absorb; dmg-=absorb;}
+      player.hp-=dmg;
+      if(player.hp<=0){paused=true; document.getElementById("ui").innerHTML="<b>GAME OVER</b><br>Atualize a página para jogar.";}
+    }
+  });
+
+  lootItems = lootItems.filter(l=>{
+    if(dist(player.x,player.y,l.x,l.y)<player.size+l.size){
+      if(l.type==='hp') player.hp=Math.min(player.maxHp,player.hp+20);
+      else if(l.type==='coin') player.coins++;
+      return false;
+    }
+    return true;
+  });
+
+  // --- Checa waves: todos inimigos mortos ---
+  if(!paused && enemies.every(e=>!e.alive)){
+    if(!lastSpawn || Date.now()-lastSpawn>1000){ // 1s delay entre waves
+      wave++;
+      spawnWave();
+      lastSpawn = Date.now();
+    }
+  }
+}
+
+// --- Draw ---
+function draw(){
+  ctx.clearRect(0,0,WIDTH,HEIGHT);
+  ctx.fillStyle=player.color; ctx.beginPath(); ctx.arc(player.x,player.y,player.size,0,Math.PI*2); ctx.fill();
+  if(player.slashAnim>0){ctx.strokeStyle=`rgba(255,0,0,${player.slashAnim/8})`; ctx.lineWidth=4; ctx.beginPath(); ctx.arc(player.x,player.y,60,0,Math.PI*2); ctx.stroke(); player.slashAnim--;}
+
+  enemies.forEach(e=>{if(!e.alive) return; ctx.fillStyle=e.color; ctx.beginPath(); ctx.arc(e.x,e.y,e.size,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='black'; ctx.fillRect(e.x-e.size,e.y-e.size-6,e.size*2,4); ctx.fillStyle='lime'; ctx.fillRect(e.x-e.size,e.y-e.size-6,(e.hp/e.maxHp)*e.size*2,4);});
+
+  lootItems.forEach(l=>{ctx.fillStyle=l.type==='hp'?'yellow':'gold'; ctx.beginPath(); ctx.arc(l.x,l.y,l.size,0,Math.PI*2); ctx.fill();});
+
+  ctx.fillStyle='white'; ctx.font='16px Arial';
+  ctx.fillText(`Wave: ${wave}`, WIDTH-120, 30);
+  ctx.fillText(`Dash CD: ${player.dashCooldown>0?(player.dashCooldown/60).toFixed(1)+'s':'Pronto'}`,10,HEIGHT-40);
+  ctx.fillText(`Ataque CD: ${player.attackCooldown>0?(player.attackCooldown/60).toFixed(1)+'s':'Pronto'}`,10,HEIGHT-20);
+
+  if(paused){ctx.fillStyle="rgba(0,0,0,0.6)"; ctx.fillRect(0,0,WIDTH,HEIGHT); ctx.fillStyle="white"; ctx.font="48px Arial"; ctx.textAlign="center"; ctx.fillText("PAUSADO",WIDTH/2,HEIGHT/2); ctx.textAlign="start";}
+}
+
+// --- Pause key ---
+window.addEventListener("keydown",e=>{if(e.key.toLowerCase()==='p'){paused=!paused; updateUI();}});
+
+// --- Loop ---
+function loop(){if(!paused) update(); draw(); requestAnimationFrame(loop);}
+
+updateUI();
+spawnWave();
+loop();
+})();
+</script>
+</body>
+</html>
